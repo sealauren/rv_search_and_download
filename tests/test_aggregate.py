@@ -149,3 +149,19 @@ def test_host_with_apostrophe_is_aggregated(tmp_path, monkeypatch):
                           config_dir=tmp_path)
     assert list(out) == ["Teegarden's Star"]
     assert out["Teegarden's Star"].exists()
+
+
+def test_corrected_offset_is_noted_not_skipped(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    host_dir = tmp_path / "downloaded_rv_tables" / "HD_39194"
+    host_dir.mkdir(parents=True)
+    (host_dir / "J_A_A_654_A104_hd39194.csv").write_text(
+        VIZIER_FILE.replace("Barycentric Julian date", "Barycentric Julian Date (BJD-2450000)")
+                   .replace("2458000.1", "52999.7").replace("2458001.1", "53002.7"))
+    out = A.aggregate_all(tmp_path / "downloaded_rv_tables", tmp_path / "agg", host="HD 39194",
+                          config_dir=tmp_path)
+    text = out["HD 39194"].read_text()
+    assert "# NOTE: J_A_A_654_A104_hd39194.csv: declared time offset" in text
+    assert "skipped" not in text
+    df = pd.read_csv(out["HD 39194"], comment="#")
+    assert df["time_bjd"].round(1).tolist() == [2452999.7, 2453002.7]

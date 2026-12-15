@@ -842,7 +842,10 @@ def write_aggregated(out_path, hostname, df, config, config_source, used_files, 
         "which kept rows had one).",
     ]
     for w in warnings:
-        lines.append(f"# WARNING: skipped {w}")
+        # A warning about a file that was still used is a note (e.g. a
+        # corrected time offset), not a skip.
+        used = w.split(": ", 1)[0] in set(used_files)
+        lines.append(f"# NOTE: {w}" if used else f"# WARNING: skipped {w}")
     lines.append("# Columns:")
     for name, unit, desc in COLUMN_DOCS:
         lines.append(f"#   {name} [{unit}] - {desc}")
