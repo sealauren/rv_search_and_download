@@ -15,9 +15,17 @@ tables into a single analysis-ready file:
     many physically distinct instruments (e.g. CORAVEL ~-16500 m/s vs.
     HAMILTON ~0 m/s for the same star) -- subtracting one whole-table
     median would leave most of those instruments' offsets untouched.
-  - Detects likely-duplicate RVs: same host, same instrument, timestamps
-    from different source tables within DUPLICATE_WINDOW_SECONDS of each
-    other (transitively grouped, not strict pairwise matching). Exactly one
+  - Checks every VizieR table's times against the plausible range of real
+    observation dates, and when the offset its header declares (e.g.
+    "BJD-2450000") puts them outside that range, uses the standard offset
+    (2400000, 2450000, MJD's 2400000.5) that brings them inside instead --
+    a few VizieR tables mislabel their own offset. Noted as a warning.
+  - Detects likely-duplicate RVs: same host, same instrument *family*
+    (HARPS, HARPS03 and HARPS15 all match each other; an unnamed table's
+    rows are assigned the family whose observations its timestamps
+    coincide with -- see assign_match_families), timestamps from different
+    source tables within DUPLICATE_WINDOW_SECONDS of each other
+    (transitively grouped, not strict pairwise matching). Exactly one
     row per such group is kept -- chosen per a configurable default-source
     policy (see load_config) -- and every other row in the group is
     dropped, so the output has exactly one row per observation.
@@ -38,6 +46,7 @@ import re
 from datetime import date
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .ads_search import RV_INSTRUMENTS
@@ -79,9 +88,21 @@ ADS_LINE_RE = re.compile(r'^# ADS: https://ui\.adsabs\.harvard\.edu/abs/(.+)/abs
 RETRIEVED_RE = re.compile(r'on (\d{4})-\d{2}-\d{2}$')
 BIBCODE_IN_PARENS_RE = re.compile(r'\((\d{4}\S*)\)')
 
-TIME_NAME_RE = re.compile(r'^(b?h?jd|time|rjd)$', re.IGNORECASE)
-TIME_DESC_RE = re.compile(r'\b(b?h?jd|julian date)\b', re.IGNORECASE)
-OFFSET_RE = re.compile(r'[bhm]?jd\s*-\s*(\d+(?:\.\d+)?)', re.IGNORECASE)
+TIME_NAME_RE = re.compile(r'^(b?h?m?jd|time|rjd)$', re.IGNORECASE)
+TIME_DESC_RE = re.compile(r'\b(b?h?m?jd|julian date)\b', re.IGNORECASE)
+# The offset may be written with thousands separators, e.g. "BJD-2,400,000.0"
+# (J/AJ/170/154) -- a plain \d+ stops at the first comma and silently
+# reads no offset at all.
+OFFSET_RE = re.compile(r'[bhm]?jd\s*[-\u2212]\s*(\d{1,3}(?:[,\s]\d{3})+|\d+)(\.\d+)?', re.IGNORECASE)
+MJD_DESC_RE = re.compile(r'\bmjd\b|modified julian', re.IGNORECASE)
+
+# Real RV observation times are after 1900-01-01 (JD 2415020.5) and not
+# more than a year in the future. A table whose declared offset puts its
+# times outside this range has a mislabeled offset (e.g. J/A+A/654/A104
+# says "BJD-2450000" but its values are BJD-2400000, which would date its
+# HARPS RVs to the 2140s).
+PLAUSIBLE_JD_MIN = 2415020.5
+CANDIDATE_TIME_OFFSETS = (2400000.0, 2450000.0, 0.0)
 
 RV_NAME_RE = re.compile(r'^rv$|radial.?vel', re.IGNORECASE)
 RV_ERR_NAME_RE = re.compile(r'^e_?rv$|rv_?err', re.IGNORECASE)
@@ -281,11 +302,52 @@ def extract_table_title(comments):
     return None
 
 
+def parse_time_offset(desc, column_name=""):
+    """Offset a time column's description declares (e.g. "BJD-2400000",
+    "BJD-2,400,000.0"); 2400000.5 for an MJD column with no explicit
+    number; else 0."""
+    m = OFFSET_RE.search(desc)
+    if m:
+        return float(re.sub(r'[,\s]', '', m.group(1)) + (m.group(2) or ""))
+    if MJD_DESC_RE.search(desc) or column_name.lower() == "mjd":
+        return 2400000.5
+    return 0.0
+
+
+def plausible_jd_max():
+    return pd.Timestamp(date.today()).to_julian_date() + 366.0
+
+
+def resolve_time_offset(values, declared_offset, mjd_like=False):
+    """Return (offset, warning_or_None). Keeps the declared offset when it
+    puts every time inside [PLAUSIBLE_JD_MIN, today + 1 yr]; otherwise uses
+    the one standard offset that does (MJD's 2400000.5 first if the column
+    looks like MJD). If none or several do, keeps the declared offset and
+    says so."""
+    v = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
+    if v.empty:
+        return declared_offset, None
+    lo, hi = v.min(), v.max()
+    jd_max = plausible_jd_max()
+
+    def ok(off):
+        return PLAUSIBLE_JD_MIN <= lo + off and hi + off <= jd_max
+
+    if ok(declared_offset):
+        return declared_offset, None
+    candidates = ((2400000.5,) if mjd_like else ()) + CANDIDATE_TIME_OFFSETS
+    good = [c for c in dict.fromkeys(candidates) if ok(c)]
+    if len(good) >= 1 and (mjd_like and good[0] == 2400000.5 or len(good) == 1):
+        return good[0], (f"declared time offset {declared_offset:g} puts times at JD {lo + declared_offset:.1f}"
+                         f"-{hi + declared_offset:.1f}, outside the plausible range; used offset {good[0]:g} instead")
+    return declared_offset, (f"time values {lo:g}-{hi:g} are implausible with the declared offset "
+                             f"{declared_offset:g} and no single standard offset fixes them -- left as declared")
+
+
 def find_time_column(columns):
     for name, info in columns.items():
         if TIME_NAME_RE.match(name) or TIME_DESC_RE.search(info["desc"]):
-            m = OFFSET_RE.search(info["desc"])
-            return name, (float(m.group(1)) if m else 0.0)
+            return name, parse_time_offset(info["desc"], name)
     return None, None
 
 
@@ -360,6 +422,8 @@ def load_vizier_table(path, columns, table_title=None):
         instrument = detect_vizier_instrument(columns, path.stem, table_title)
 
     raw_time = pd.read_csv(path, comment="#", usecols=[time_col], dtype=str)[time_col]
+    mjd_like = bool(MJD_DESC_RE.search(columns[time_col]["desc"])) or time_col.lower() == "mjd"
+    offset, note = resolve_time_offset(df[time_col], offset, mjd_like=mjd_like)
     out = pd.DataFrame({
         "time_bjd": df[time_col].astype(float) + offset,
         "time_precision_days": raw_time.map(decimal_text_precision),
@@ -369,7 +433,7 @@ def load_vizier_table(path, columns, table_title=None):
         "instrument": instrument,
     })
     extras = df.drop(columns=[c for c in (time_col, rv_col, err_col) if c], errors="ignore")
-    return pd.concat([out, extras.reset_index(drop=True)], axis=1), None
+    return pd.concat([out, extras.reset_index(drop=True)], axis=1), note
 
 
 def load_dace_table(path):
@@ -411,8 +475,9 @@ def load_dace_table(path):
 
 def load_source_file(path):
     """Return (standardized DataFrame, warning) for one downloaded RV
-    table; warning is None on success, or a string explaining why the file
-    was skipped (df is then None)."""
+    table. If df is None, warning explains why the file was skipped;
+    otherwise warning is None or a non-fatal note (e.g. a time offset that
+    was corrected)."""
     comments = parse_header(path)
     source_type = detect_source_type(comments)
     bibcode = extract_bibcode(comments, source_type)
@@ -442,12 +507,114 @@ def load_source_file(path):
     df["source_table"] = path.name
     df["source_type"] = source_type
     df["_fallback_year"] = fallback_year
-    return df, None
+    return df, warning  # warning here is a non-fatal note (e.g. a corrected time offset), or None
+
+
+# Abbreviations some tables use for an instrument, as label prefixes
+# (after upper-casing and dropping punctuation): "CARM_VIS" is CARMENES,
+# DACE's "HARPN" is HARPS-N.
+FAMILY_PREFIX_ALIASES = {"CARM": "CARMENES", "HARPN": "HARPS-N"}
+
+
+def instrument_family(label):
+    """The RV_INSTRUMENTS name a label belongs to, ignoring case,
+    punctuation and version/era suffixes: "HARPS03", "HARPS15" and "HARPS"
+    are all HARPS; "ESPRESSO19" and "ESPRESSOpre" are ESPRESSO;
+    "HIRES-POST04" is HIRES; "HARPS-N"/"HARPSN" is HARPS-N (the longest
+    matching name wins). None for a label naming no known instrument
+    (e.g. a VizieR pseudo-label "table:...", or "Pre"/"Post").
+
+    Used only to decide which rows can be duplicates of each other; the
+    output keeps each row's own `instrument` label, so versioned labels
+    (HARPS03 vs HARPS15) still get separate RV zero points downstream.
+    """
+    s = re.sub(r"[^A-Z0-9]", "", str(label).upper())
+    best, best_len = None, 0
+    prefixes = [(re.sub(r"[^A-Z0-9]", "", i.upper()), i) for i in RV_INSTRUMENTS] + list(FAMILY_PREFIX_ALIASES.items())
+    for key, inst in prefixes:
+        if s.startswith(key) and len(key) > best_len:
+            best, best_len = inst, len(key)
+    return best
+
+
+# Spectrographs with more than one simultaneous channel (CARMENES VIS/NIR,
+# MAROON-X red/blue) produce one RV per arm for the *same* exposure: same
+# instrument, same timestamp, but independent measurements, never
+# duplicates. The arm is read from the row's label or its source table's
+# name (e.g. "CARM_VIS", "MAROON-X_r1", "..._rv_nir.csv").
+ARM_RE = re.compile(r'(?:^|[^A-Za-z])(vis|nir|red|blue|[rb](?=\d))(?:$|[^A-Za-z])', re.IGNORECASE)
+ARM_NAMES = {"vis": "VIS", "nir": "NIR", "red": "RED", "r": "RED", "blue": "BLUE", "b": "BLUE"}
+
+
+def instrument_arm(label, source_table=""):
+    """'VIS', 'NIR', 'RED' or 'BLUE' if the label (or, failing that, the
+    source table's file name) names a spectrograph arm; else None."""
+    for text in (str(label), Path(str(source_table)).stem):
+        m = ARM_RE.search(text)
+        if m:
+            return ARM_NAMES[m.group(1).lower()]
+    return None
+
+
+def assign_match_families(df, window_seconds=DUPLICATE_WINDOW_SECONDS, min_fraction=0.5):
+    """Series aligned to df.index: the key each row is matched under in
+    find_duplicate_groups -- its instrument family plus, for multi-arm
+    spectrographs, the arm ("CARMENES/VIS"), so simultaneous VIS and NIR
+    RVs of one exposure are never taken for duplicates.
+
+    Rows whose label names a known instrument get instrument_family(label).
+    A (source_table, label) group whose label names none -- a VizieR table
+    titled without an instrument ("table:J_A_A_602_A88_tablea1"), or
+    labelled only "Pre"/"Post" -- is assigned the key of the rows in
+    *another* source table whose timestamps its own coincide with (within
+    the duplicate window) for at least `min_fraction` of its rows: a table
+    of unnamed provenance whose epochs are one instrument's epochs is that
+    instrument's data. Known families are tried first, then other unnamed
+    groups (two papers' tables of the same unnamed data). Otherwise it
+    keeps a key of its own label, so it only matches rows carrying that
+    same label (the previous behavior).
+    """
+    window_days = window_seconds / 86400.0
+    # object dtype keeps None as None (a default Series turns it into NaN)
+    fam = pd.Series([instrument_family(l) for l in df["instrument"]], index=df.index, dtype=object)
+    arm = pd.Series([instrument_arm(l, t) for l, t in zip(df["instrument"], df["source_table"])],
+                    index=df.index, dtype=object)
+    key = pd.Series([("label:" + str(l)) if f is None else (f if a is None else f"{f}/{a}")
+                     for f, a, l in zip(fam, arm, df["instrument"])], index=df.index, dtype=object)
+
+    def coincident(times, ref):
+        ref = np.sort(ref)
+        pos = np.clip(np.searchsorted(ref, times), 0, len(ref) - 1)
+        prev = np.clip(pos - 1, 0, len(ref) - 1)
+        nearest = np.minimum(np.abs(ref[pos] - times), np.abs(ref[prev] - times))
+        return int((nearest <= window_days).sum())
+
+    unnamed = sorted(df[fam.isna()].groupby(["source_table", "instrument"]).groups.items(),
+                     key=lambda kv: -len(kv[1]))
+    for (table, _label), idx in unnamed:
+        times = df.loc[idx, "time_bjd"].to_numpy(dtype=float)
+        own_arm = instrument_arm(_label, table)
+        others = df[(df["source_table"] != table) & (key != key.loc[idx[0]])]
+        if own_arm is not None:  # an arm-tagged table only matches that arm (or arm-less data)
+            others = others[[a in (None, own_arm) for a in arm.loc[others.index]]]
+        best, best_n = None, 0
+        for known_first in (True, False):
+            pool = others[fam.loc[others.index].notna() == known_first]
+            for k, kidx in pool.groupby(key.loc[pool.index]).groups.items():
+                n = coincident(times, pool.loc[kidx, "time_bjd"].to_numpy(dtype=float))
+                if n > best_n:
+                    best, best_n = k, n
+            if best is not None and best_n >= min_fraction * len(times):
+                break
+        if best is not None and best_n >= min_fraction * len(times):
+            key.loc[idx] = best
+    return key
 
 
 def find_duplicate_groups(df, window_seconds=DUPLICATE_WINDOW_SECONDS):
-    """Greedy, constrained union-find over rows sharing an instrument,
-    sorted by time: candidate pairs within the matching tolerance of each
+    """Greedy, constrained union-find over rows sharing an instrument
+    family (the `instrument_match` column if present -- see
+    assign_match_families -- else `instrument`), sorted by time: candidate pairs within the matching tolerance of each
     other are merged into the same group, closest-in-time first, *except*
     a merge is refused whenever it would put two rows sharing the same
     (source_table, source_bibcode) key into one group -- two rows from the
@@ -516,8 +683,18 @@ def find_duplicate_groups(df, window_seconds=DUPLICATE_WINDOW_SECONDS):
 
     precision = df["time_precision_days"] if "time_precision_days" in df.columns else pd.Series(0.0, index=df.index)
     tol = (precision.fillna(0.0) / 2).clip(lower=window_days)
+    # DACE times are mid-exposure; a paper's own table may give another
+    # point of the same exposure (L 98-59: J/AJ/170/154 HARPS times sit
+    # 380-410 s from DACE's for 900 s exposures). Where a DACE row's
+    # exposure time is known, it may match anything within half its
+    # exposure plus the usual window -- still shorter than the spacing of
+    # two back-to-back exposures, so distinct observations are not merged.
+    if "texp" in df.columns and "source_type" in df.columns:
+        texp = pd.to_numeric(df["texp"], errors="coerce").where(df["source_type"] == "dace")
+        tol = pd.concat([tol, (texp / 2 / 86400.0 + window_days).fillna(0.0)], axis=1).max(axis=1)
 
-    for _, idx in df.groupby("instrument").groups.items():
+    match_col = "instrument_match" if "instrument_match" in df.columns else "instrument"
+    for _, idx in df.groupby(match_col).groups.items():
         order = sorted(idx, key=lambda i: df.at[i, "time_bjd"])
         # A safe (possibly loose) upper bound to scan to -- the actual
         # merge below still applies the precise per-pair tolerance, so
@@ -581,7 +758,7 @@ def choose_preferred(df, group_id, config):
 
 FRONT_COLUMNS = [
     "host", "time_bjd", "rv_mps", "rv_err_mps", "rv_raw_mps", "rv_median_subtracted_mps",
-    "instrument", "source_table", "source_type", "source_bibcode", "year",
+    "instrument", "instrument_match", "source_table", "source_type", "source_bibcode", "year",
     "duplicate_group",
 ]
 
@@ -599,6 +776,7 @@ def aggregate_host(host_dir, hostname, config, window_seconds=DUPLICATE_WINDOW_S
         df, warning = load_source_file(path)
         if warning:
             warnings.append(f"{path.name}: {warning}")
+        if df is None:
             continue
         df = df.dropna(subset=["time_bjd", "rv_raw_mps"])
         if len(df) == 0:
@@ -620,6 +798,7 @@ def aggregate_host(host_dir, hostname, config, window_seconds=DUPLICATE_WINDOW_S
     combined["year"] = combined["year"].fillna(combined["_fallback_year"])
     combined = combined.drop(columns=["_fallback_year"])
 
+    combined["instrument_match"] = assign_match_families(combined, window_seconds=window_seconds)
     combined["duplicate_group"] = find_duplicate_groups(combined, window_seconds=window_seconds)
     is_preferred = choose_preferred(combined, combined["duplicate_group"], config)
     n_dropped = int((~is_preferred).sum())
@@ -640,6 +819,7 @@ COLUMN_DOCS = [
     ("rv_raw_mps", "m/s", "Radial velocity before median subtraction"),
     ("rv_median_subtracted_mps", "m/s", "Per (source_table, instrument) median subtracted from rv_raw_mps"),
     ("instrument", "-", "Spectrograph/instrument name (best-effort 'table:<id>' fallback if undetermined)"),
+    ("instrument_match", "-", "Instrument family used to match duplicates across sources (see assign_match_families)"),
     ("source_table", "-", "Downloaded file this row came from (under downloaded_rv_tables/<host>/)"),
     ("source_type", "-", "vizier or dace"),
     ("source_bibcode", "-", "ADS bibcode for this row's source/publication, if known"),
@@ -662,7 +842,10 @@ def write_aggregated(out_path, hostname, df, config, config_source, used_files, 
         "which kept rows had one).",
     ]
     for w in warnings:
-        lines.append(f"# WARNING: skipped {w}")
+        # A warning about a file that was still used is a note (e.g. a
+        # corrected time offset), not a skip.
+        used = w.split(": ", 1)[0] in set(used_files)
+        lines.append(f"# NOTE: {w}" if used else f"# WARNING: skipped {w}")
     lines.append("# Columns:")
     for name, unit, desc in COLUMN_DOCS:
         lines.append(f"#   {name} [{unit}] - {desc}")
@@ -684,13 +867,20 @@ def aggregate_all(downloaded_dir="downloaded_rv_tables", out_dir="aggregated_rv_
     print(f"Duplicate-resolution policy: {config.get('duplicate_default')} "
           f"(preferred_source_order={config.get('preferred_source_order')}) -- from {config_source}")
 
-    wanted = {h.strip() for h in host.split(",")} if host else None
+    # download.py names each folder sanitize(hostname), which is lossy
+    # ("Teegarden's Star" -> "Teegarden_s_Star"), so match the requested
+    # hosts by their sanitized form and keep the caller's own spelling --
+    # turning "_" back into spaces never matches a name with an apostrophe.
+    wanted = {sanitize(h.strip()): h.strip() for h in host.split(",") if h.strip()} if host else None
 
     results = {}
     for host_dir in sorted(p for p in downloaded_dir.iterdir() if p.is_dir()):
-        hostname = host_dir.name.replace("_", " ")
-        if wanted and hostname not in wanted and host_dir.name not in wanted:
-            continue
+        if wanted is not None:
+            if host_dir.name not in wanted:
+                continue
+            hostname = wanted[host_dir.name]
+        else:
+            hostname = host_dir.name.replace("_", " ")
         print(hostname)
         df, warnings, used, n_dropped = aggregate_host(host_dir, hostname, config, window_seconds)
         for w in warnings:

@@ -74,12 +74,15 @@ For every host star in the input table, this pipeline:
 
 4. **Aggregates each host's downloaded table(s)** into a single
    analysis-ready file: standardizes time/RV/RV-error into BJD, RV (m/s),
-   and RV error (m/s); drops any DACE row superseded by a newer pipeline
+   and RV error (m/s) -- checking each VizieR table's times against the
+   range of real observation dates and correcting a mislabeled BJD offset
+   (see "Time offsets" below); drops any DACE row superseded by a newer pipeline
    (DRS) reprocessing of the same observation (`is_latest_drs == False`);
    median-subtracts the RV column within each (table, instrument) group to
    remove pipeline-to-pipeline systemic offsets; and detects likely-duplicate
-   RVs (same host and instrument, timestamps within 90 seconds of each
-   other, widened further for coarsely-rounded timestamps -- see below),
+   RVs (same host and instrument family, timestamps within 90 seconds of
+   each other, widened further for coarsely-rounded timestamps and for
+   DACE exposure lengths -- see below),
    keeping only one "preferred" row per group per a configurable policy
    and dropping the rest, so the output has exactly one row per observation.
    Written to `aggregated_rv_tables/<host>_rvs_aggregated.csv` -- this is
@@ -251,6 +254,33 @@ since re-published the same exposures under Weiss et al. 2024 with 4-5 --
 even 90s isn't always enough, since the coarser timestamp can be off by
 its own rounding step on top of the timescale gap).
 
+**Instrument families.** "Same instrument" means the same instrument
+*family*, so versioned or differently spelled labels for one spectrograph
+still match: DACE's HARPS03/HARPS15 match a paper's plain "HARPS",
+ESPRESSO18/19 match "ESPRESSOpre", "CARM_VIS" is CARMENES, "HARPN" is
+HARPS-N (`aggregate.instrument_family`). Each row keeps its own
+`instrument` label in the output (so HARPS03 and HARPS15 still get
+separate zero points downstream); the family used for matching is written
+to a new `instrument_match` column. A table whose instrument can't be
+named at all (a `table:<id>` pseudo-label, or bare "Pre"/"Post") is given
+the family whose observations, in another source table, its timestamps
+coincide with for at least half its rows -- or, failing that, another
+unnamed table's whose timestamps it shares (two papers' tables of the
+same data) (`aggregate.assign_match_families`).
+
+**Multi-arm spectrographs.** CARMENES (VIS/NIR) and MAROON-X (red/blue)
+give one RV per arm for the *same* exposure. Those are independent
+measurements, not duplicates, so the arm -- read from the label or the
+source table's file name ("CARM_VIS", "MAROON-X_r1", "..._rv_nir.csv") --
+is part of the matching key ("CARMENES/VIS" vs "CARMENES/NIR").
+
+**Exposure length.** DACE times are mid-exposure, but a paper's own table
+may time the same exposure differently (L 98-59: J/AJ/170/154's HARPS
+times sit 380-410 s from DACE's, for 900 s exposures). A DACE row with a
+known `texp` may therefore match anything within half its exposure time
+plus the 90-second window -- still less than the spacing of two
+back-to-back exposures, so distinct observations aren't merged.
+
 Exactly one row per duplicate group is kept, and the rest are dropped --
 the aggregated output never contains more than one row per observation.
 The kept row still carries a `duplicate_group` id (so you can see it had a
@@ -284,6 +314,25 @@ Edit it (or delete it to fall back to the built-in defaults), or run
 `rv-aggregate-rvs --init-config global` to write the starter file
 globally instead. The active policy and where it came from is also
 printed at the start of every run.
+
+### Time offsets (stage 4)
+
+A VizieR table's time offset is read from its column description
+("BJD-2400000", including thousands separators like "BJD-2,400,000.0";
+an MJD column with no number means 2400000.5). Some tables mislabel it --
+J/A+A/654/A104 says "BJD-2450000" but its values are BJD-2400000, which
+would date its HARPS RVs to the 2140s. So every table's times are checked
+against the plausible range of real observations (1900 to one year from
+today); if the declared offset falls outside it, the one standard offset
+(2400000, 2450000, or none) that falls inside is used instead, and the
+correction is printed as a warning and recorded in the output header.
+
+## Tests
+
+```bash
+pip install pytest
+pytest tests/
+```
 
 ## Known limitations
 
